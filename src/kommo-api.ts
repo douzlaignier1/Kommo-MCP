@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import axios, { AxiosInstance, type InternalAxiosRequestConfig } from 'axios';
 
 export interface KommoConfig {
@@ -7,6 +9,8 @@ export interface KommoConfig {
   maxRetries?: number;
   timezone?: string;
   requestsPerSecond?: number;
+  /** Pasta do freio 429 compartilhado entre processos da mesma origem (padrão: KOMMO_SHARED_COOLDOWN_DIR). */
+  sharedCooldownDir?: string;
 }
 
 interface CalendarDate {
@@ -112,6 +116,94 @@ interface RateLimitState {
 }
 
 const rateLimitStates = new Map<string, RateLimitState>();
+
+// O limite da Kommo é por IP de origem: um 429 suspende, sem nova tentativa, todas as contas
+// do processo e, com KOMMO_SHARED_COOLDOWN_DIR, todos os processos que leem a mesma pasta,
+// pelo tempo que a Kommo informar (o maior entre o cabeçalho Retry-After e o campo retry_after
+// do corpo; sem os dois, 300 s). Nenhum prazo informado é encurtado.
+const DEFAULT_429_COOLDOWN_MS = 300_000;
+const MAX_DATE_MS = 8.64e15; // maior instante que o Date representa
+const FREIO_NOME = /^429-(\d+)-[\w.-]+\.json$/;
+let processCooldownUntil = 0;
+
+export function cooldownFrom429(headers: unknown, data: unknown, now = Date.now()): number {
+  const header =
+    headers && typeof headers === 'object'
+      ? parseRetryAfter((headers as Record<string, unknown>)['retry-after'], now)
+      : undefined;
+  const body =
+    data && typeof data === 'object'
+      ? parseRetryAfter((data as Record<string, unknown>)['retry_after'], now)
+      : undefined;
+  const informado = [header, body].filter((v): v is number => v !== undefined);
+  const espera = informado.length > 0 ? Math.max(...informado) : DEFAULT_429_COOLDOWN_MS;
+  return Math.max(espera, 1_000);
+}
+
+export function processCooldownRemainingMs(now = Date.now()): number {
+  return Math.max(0, processCooldownUntil - now);
+}
+
+export function resetProcessCooldownForTests(): void {
+  processCooldownUntil = 0;
+}
+
+/**
+ * Maior prazo de suspensão gravado na pasta compartilhada. Cada 429 grava um arquivo próprio
+ * (nome com o prazo), então suspensões simultâneas nunca se sobrescrevem. Pasta ausente = sem
+ * freio. Pasta ilegível = suspenso (falha fechada), para nenhuma chamada sair antes do prazo.
+ */
+export function readSharedCooldown(dir: string | undefined, now = Date.now()): number {
+  if (!dir) return 0;
+  let nomes: string[];
+  try {
+    nomes = fs.readdirSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    console.error(`[${new Date().toISOString()}] ERROR: freio 429 compartilhado ilegível`, error);
+    return MAX_DATE_MS;
+  }
+  let maior = 0;
+  for (const nome of nomes) {
+    const m = FREIO_NOME.exec(nome);
+    if (!m) continue;
+    const until = Number(m[1]);
+    if (until > maior) maior = until;
+    if (until < now - 60_000) {
+      try {
+        fs.unlinkSync(path.join(dir, nome));
+      } catch {
+        // outro processo já apagou
+      }
+    }
+  }
+  return maior;
+}
+
+export function writeSharedCooldown(dir: string | undefined, until: number, origin: string): void {
+  if (!dir) return;
+  const sufixo = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `.${sufixo}.tmp`);
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify({
+        until,
+        until_iso: new Date(until).toISOString(),
+        status: 429,
+        origin,
+        at: new Date().toISOString(),
+      }),
+    );
+    fs.renameSync(tmp, path.join(dir, `429-${Math.round(until)}-${sufixo}.json`));
+  } catch (error) {
+    console.error(
+      `[${new Date().toISOString()}] ERROR: freio 429 compartilhado não gravado`,
+      error,
+    );
+  }
+}
 
 export function parseRetryAfter(value: unknown, now = Date.now()): number | undefined {
   if (typeof value !== 'string' && typeof value !== 'number') return undefined;
@@ -453,7 +545,25 @@ export class KommoAPI {
         'Content-Type': 'application/json',
       },
     });
+    const sharedCooldownDir = config.sharedCooldownDir ?? process.env.KOMMO_SHARED_COOLDOWN_DIR;
+    const origin = (() => {
+      try {
+        return new URL(config.baseUrl).host;
+      } catch {
+        return config.baseUrl;
+      }
+    })();
+    const assertNotSuspended = () => {
+      const until = Math.max(processCooldownUntil, readSharedCooldown(sharedCooldownDir));
+      if (until > Date.now()) {
+        throw new Error(
+          `Kommo respondeu 429: chamadas suspensas até ${new Date(until).toISOString()} ` +
+            '(sem nova tentativa; o limite da Kommo é por IP)',
+        );
+      }
+    };
     this.client.interceptors.request.use(async (request) => {
+      assertNotSuspended();
       const scheduled = this.rateLimitState.queue.then(async () => {
         const waitMs =
           Math.max(0, this.rateLimitState.nextRequestAt, this.rateLimitState.cooldownUntil) -
@@ -463,6 +573,7 @@ export class KommoAPI {
       });
       this.rateLimitState.queue = scheduled.catch(() => undefined);
       await scheduled;
+      assertNotSuspended(); // um 429 pode ter chegado enquanto a chamada esperava na fila
       return request;
     });
     this.client.interceptors.response.use(undefined, async (error: unknown) => {
@@ -471,16 +582,23 @@ export class KommoAPI {
       const method = request.method?.toUpperCase() ?? 'GET';
       const status = error.response?.status;
       const retryableMethod = ['GET', 'HEAD', 'OPTIONS'].includes(method);
-      const retryableFailure =
-        status === 429 || status === 502 || status === 503 || status === 504 || !error.response;
-      const retryAfter = error.response?.headers['retry-after'];
-      const retryAfterMs = parseRetryAfter(retryAfter);
-      if (status === 429 && retryAfterMs !== undefined) {
-        this.rateLimitState.cooldownUntil = Math.max(
-          this.rateLimitState.cooldownUntil,
-          Date.now() + retryAfterMs,
+      if (status === 429) {
+        // nunca repete 429: suspende o processo (e os outros, pela pasta) e devolve o erro
+        const until = Math.min(
+          Date.now() + cooldownFrom429(error.response?.headers, error.response?.data),
+          MAX_DATE_MS,
         );
+        processCooldownUntil = Math.max(processCooldownUntil, until);
+        writeSharedCooldown(sharedCooldownDir, processCooldownUntil, origin);
+        console.warn(
+          `[${new Date().toISOString()}] WARN: Kommo 429 em ${origin}; chamadas suspensas até ` +
+            `${new Date(processCooldownUntil).toISOString()} (sem nova tentativa)`,
+        );
+        throw error;
       }
+      const retryableFailure =
+        status === 502 || status === 503 || status === 504 || !error.response;
+      const retryAfterMs = parseRetryAfter(error.response?.headers['retry-after']);
       request.retryCount = request.retryCount ?? 0;
       if (!retryableMethod || !retryableFailure || request.retryCount >= maxRetries) throw error;
 

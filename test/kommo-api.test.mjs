@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { KommoAPI, parseRetryAfter } from '../dist/kommo-api.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  KommoAPI,
+  parseRetryAfter,
+  cooldownFrom429,
+  processCooldownRemainingMs,
+  resetProcessCooldownForTests,
+  readSharedCooldown,
+  writeSharedCooldown,
+} from '../dist/kommo-api.js';
 
 test('rejects unsafe retry and timeout configuration', () => {
   const baseConfig = { baseUrl: 'https://example.kommo.com', accessToken: 'token' };
@@ -49,12 +60,165 @@ test('Salesbot requests follow the documented v4 payloads', async (context) => {
   ]);
 });
 
-test('GET requests retry a 429 and honor Retry-After', async (context) => {
+function tempCooldownDir(context) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kommo-freio-'));
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, 'freio');
+}
+
+test('a 429 is never retried and suspends every client of the process (limit is per IP)', async (context) => {
+  context.after(() => resetProcessCooldownForTests());
+  let attempts = 0;
+  const baseUrl = await withServer(context, (_request, response) => {
+    attempts += 1;
+    response.writeHead(429, { 'Retry-After': '30' }).end();
+  });
+  const api = new KommoAPI({ baseUrl, accessToken: 'test', maxRetries: 3 });
+  const otherAccount = new KommoAPI({
+    baseUrl: `${baseUrl}/`,
+    accessToken: 'test2',
+    maxRetries: 3,
+  });
+
+  await assert.rejects(
+    () => api.getAccount(),
+    (error) => error.response?.status === 429,
+  );
+  assert.equal(attempts, 1);
+  const remaining = processCooldownRemainingMs();
+  assert.ok(remaining > 25_000 && remaining <= 30_000, `cooldown ${remaining}`);
+  await assert.rejects(() => otherAccount.getAccount(), /suspensas até/);
+  assert.equal(attempts, 1);
+  assert.equal(parseRetryAfter('2'), 2000);
+});
+
+test('429 cooldown honors the longest informed wait, never shortened, else 300 s', () => {
+  assert.equal(cooldownFrom429({}, { retry_after: 120 }), 120_000);
+  assert.equal(cooldownFrom429({ 'retry-after': '10' }, { retry_after: 120 }), 120_000);
+  assert.equal(cooldownFrom429({ 'retry-after': '7200' }, { retry_after: 60 }), 7_200_000);
+  assert.equal(cooldownFrom429({}, { retry_after: 86_400 }), 86_400_000);
+  assert.equal(cooldownFrom429({}, '<html>Too Many Requests</html>'), 300_000);
+  assert.equal(cooldownFrom429({ 'retry-after': '0' }, undefined), 1_000);
+});
+
+test('a suspension longer than one hour is kept in full', async (context) => {
+  context.after(() => resetProcessCooldownForTests());
+  const dir = tempCooldownDir(context);
+  const baseUrl = await withServer(context, (_request, response) => {
+    response.writeHead(429, { 'Content-Type': 'application/json' }).end('{"retry_after":7200}');
+  });
+  const api = new KommoAPI({ baseUrl, accessToken: 'a', sharedCooldownDir: dir });
+  await assert.rejects(() => api.getAccount());
+  const remaining = processCooldownRemainingMs();
+  assert.ok(remaining > 7_195_000 && remaining <= 7_200_000, `cooldown ${remaining}`);
+  assert.ok(readSharedCooldown(dir) - Date.now() > 7_195_000);
+});
+
+test('a 429 in one process suspends the other processes that share the cooldown dir', async (context) => {
+  context.after(() => resetProcessCooldownForTests());
+  const dir = tempCooldownDir(context);
+  let hitsA = 0;
+  let hitsB = 0;
+  const baseA = await withServer(context, (_request, response) => {
+    hitsA += 1;
+    response
+      .writeHead(429, { 'Content-Type': 'application/json' })
+      .end('{"retry_after":60,"title":"Too Many Requests"}');
+  });
+  const baseB = await withServer(context, (_request, response) => {
+    hitsB += 1;
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"id":2}');
+  });
+  const contaA = new KommoAPI({ baseUrl: baseA, accessToken: 'a', sharedCooldownDir: dir });
+  await assert.rejects(
+    () => contaA.getAccount(),
+    (error) => error.response?.status === 429,
+  );
+  assert.equal(hitsA, 1);
+
+  const arquivos = fs.readdirSync(dir).filter((n) => n.endsWith('.json'));
+  assert.equal(arquivos.length, 1);
+  const gravado = JSON.parse(fs.readFileSync(path.join(dir, arquivos[0]), 'utf8'));
+  assert.equal(gravado.status, 429);
+  assert.ok(gravado.until - Date.now() > 55_000 && gravado.until - Date.now() <= 60_000);
+  assert.equal(gravado.origin, new URL(baseA).host);
+
+  // outro processo: sem memória do 429, só a pasta
+  resetProcessCooldownForTests();
+  const contaB = new KommoAPI({ baseUrl: baseB, accessToken: 'b', sharedCooldownDir: dir });
+  await assert.rejects(() => contaB.getAccount(), /suspensas até/);
+  assert.equal(hitsB, 0);
+
+  // passado o prazo, volta sozinho
+  for (const n of fs.readdirSync(dir)) fs.rmSync(path.join(dir, n));
+  writeSharedCooldown(dir, Date.now() - 1, 'x');
+  assert.equal((await contaB.getAccount()).id, 2);
+  assert.equal(hitsB, 1);
+});
+
+test('simultaneous suspensions are never lost, in any write order', (context) => {
+  const dir = tempCooldownDir(context);
+  assert.equal(readSharedCooldown(dir), 0); // pasta ausente = sem freio
+  const longo = Date.now() + 600_000;
+  const curto = Date.now() + 5_000;
+  writeSharedCooldown(dir, longo, 'a.kommo.com');
+  writeSharedCooldown(dir, curto, 'b.kommo.com'); // escrito depois, prazo menor
+  assert.equal(readSharedCooldown(dir), Math.round(longo));
+  // 20 gravações "simultâneas" com prazos embaralhados: vale sempre o maior
+  const prazos = Array.from({ length: 20 }, (_, i) => Date.now() + 1_000 * ((i * 7) % 20));
+  for (const p of prazos) writeSharedCooldown(dir, p, 'c.kommo.com');
+  assert.equal(readSharedCooldown(dir), Math.round(longo));
+  // lixo na pasta não conta
+  fs.writeFileSync(path.join(dir, 'isto-nao-e-freio.txt'), 'x');
+  fs.writeFileSync(path.join(dir, '.temporario.tmp'), '{"until":99999999999999}');
+  assert.equal(readSharedCooldown(dir), Math.round(longo));
+  assert.equal(readSharedCooldown(undefined), 0);
+});
+
+test('expired suspensions are cleaned up and stop blocking', (context) => {
+  const dir = tempCooldownDir(context);
+  writeSharedCooldown(dir, Date.now() - 120_000, 'a.kommo.com');
+  assert.ok(readSharedCooldown(dir) < Date.now());
+  assert.equal(fs.readdirSync(dir).filter((n) => n.endsWith('.json')).length, 0);
+});
+
+test('an unreadable cooldown dir blocks calls (fail closed)', async (context) => {
+  context.after(() => resetProcessCooldownForTests());
+  const raiz = fs.mkdtempSync(path.join(os.tmpdir(), 'kommo-freio-'));
+  context.after(() => fs.rmSync(raiz, { recursive: true, force: true }));
+  const naoPasta = path.join(raiz, 'arquivo');
+  fs.writeFileSync(naoPasta, 'não sou pasta'); // readdir falha com ENOTDIR
+  let hits = 0;
+  const baseUrl = await withServer(context, (_request, response) => {
+    hits += 1;
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"id":4}');
+  });
+  const api = new KommoAPI({ baseUrl, accessToken: 'a', sharedCooldownDir: naoPasta });
+  await assert.rejects(() => api.getAccount(), /suspensas até/);
+  assert.equal(hits, 0);
+});
+
+test('without a shared dir the client works as before', async (context) => {
+  context.after(() => resetProcessCooldownForTests());
+  const previous = process.env.KOMMO_SHARED_COOLDOWN_DIR;
+  delete process.env.KOMMO_SHARED_COOLDOWN_DIR;
+  context.after(() => {
+    if (previous !== undefined) process.env.KOMMO_SHARED_COOLDOWN_DIR = previous;
+  });
+  const baseUrl = await withServer(context, (_request, response) => {
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"id":3}');
+  });
+  const api = new KommoAPI({ baseUrl, accessToken: 'test', maxRetries: 0 });
+  assert.equal((await api.getAccount()).id, 3);
+});
+
+test('GET requests still retry transient 503 without touching the 429 cooldown', async (context) => {
+  context.after(() => resetProcessCooldownForTests());
   let attempts = 0;
   const baseUrl = await withServer(context, (_request, response) => {
     attempts += 1;
     if (attempts === 1) {
-      response.writeHead(429, { 'Retry-After': '0' }).end();
+      response.writeHead(503, { 'Retry-After': '0' }).end();
       return;
     }
     response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"id":1,"name":"Conta"}');
@@ -63,7 +227,7 @@ test('GET requests retry a 429 and honor Retry-After', async (context) => {
 
   assert.equal((await api.getAccount()).id, 1);
   assert.equal(attempts, 2);
-  assert.equal(parseRetryAfter('2'), 2000);
+  assert.equal(processCooldownRemainingMs(), 0);
 });
 
 test('coordinates concurrent requests below the configured process rate', async (context) => {
