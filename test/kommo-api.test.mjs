@@ -480,3 +480,34 @@ test('listLeads returns an empty list when Kommo answers 204', async (context) =
   const api = new KommoAPI({ baseUrl, accessToken: 'test', maxRetries: 0 });
   assert.deepEqual(await api.listLeads({ query: 'inexistente' }), { _embedded: { leads: [] } });
 });
+
+test('getBots paginates, keeps the active flag and accepts 204', async (context) => {
+  const pages = [];
+  const page1 = Array.from({ length: 50 }, (_, i) => ({
+    id: i + 1,
+    name: `Bot ${i + 1}`,
+    type_functionality: 'regular',
+    settings: { active: i % 2 === 0 },
+  }));
+  const baseUrl = await withServer(context, (request, response) => {
+    const page = new URL(request.url, 'http://x').searchParams.get('page');
+    pages.push(page);
+    const items = page === '1' ? page1 : [{ id: 51, name: 'Sem estado' }];
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ _embedded: { items } }));
+  });
+  const api = new KommoAPI({ baseUrl, accessToken: 'test', maxRetries: 0 });
+  const result = await api.getBots();
+  assert.deepEqual(pages, ['1', '2']);
+  assert.equal(result.total, 51);
+  assert.equal(result.complete, true);
+  assert.equal(result.bots[0].active, true);
+  assert.equal(result.bots[1].active, false);
+  assert.equal(result.bots[50].active, null);
+
+  const emptyUrl = await withServer(context, (_request, response) => {
+    response.writeHead(204).end();
+  });
+  const empty = new KommoAPI({ baseUrl: emptyUrl, accessToken: 'test', maxRetries: 0 });
+  assert.deepEqual(await empty.getBots(), { total: 0, complete: true, bots: [] });
+});

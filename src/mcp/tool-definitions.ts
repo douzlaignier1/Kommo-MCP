@@ -378,6 +378,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   {
+    name: 'get_bots',
+    title: 'Listar Salesbots',
+    description:
+      'Listar os Salesbots da conta com id, nome, tipo e active (true = ligado, false = desligado, null = a Kommo não informou). Não traz passos, textos nem gatilhos. complete=false indica lista cortada.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
     name: 'get_tags',
     title: 'Listar tags',
     description: 'Listar as tags cadastradas na conta para leads, contatos ou empresas.',

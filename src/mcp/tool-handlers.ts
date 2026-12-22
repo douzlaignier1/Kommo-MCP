@@ -226,6 +226,9 @@ export async function executeTool(
     case 'get_webhooks':
       return textResult(await kommoAPI.getWebhooks(args?.destination as string | undefined));
 
+    case 'get_bots':
+      return textResult(await kommoAPI.getBots());
+
     case 'get_tags': {
       const entityType = args?.entity_type;
       if (!isEntityType(entityType)) {

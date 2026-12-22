@@ -163,6 +163,8 @@ test('every advertised tool has an executable handler', async () => {
     get_event_types: {},
     get_unsorted: {},
     get_unsorted_summary: {},
+    get_webhooks: {},
+    get_bots: {},
     get_tags: { entity_type: 'leads' },
     get_entity_tags: { entity_type: 'leads', entity_id: 1 },
     add_tags: { entity_type: 'leads', entity_id: 1, tags: ['x'] },

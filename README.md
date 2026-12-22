@@ -44,7 +44,7 @@ Desktop, etc.).
   compatibilidade stateless para clientes da família 2025
 - **Dois transportes oficiais**: Streamable HTTP para serviços remotos e
   `stdio` para clientes locais
-- **34 tools**: leads, contatos, empresas, tarefas, pipelines, notas,
+- **35 tools**: leads, contatos, empresas, tarefas, pipelines, notas,
   campos personalizados, tags, eventos, não organizados, relatórios,
   dashboard, Salesbot, motivos de perda
 - **5 resources**: relatório de vendas, pipelines, motivos de perda,
@@ -248,6 +248,7 @@ pela tela de Connectors.
 
 | Tool              | Descrição                                      |
 | ----------------- | ---------------------------------------------- |
+| `get_bots`        | Salesbots da conta e se estão ligados          |
 | `get_tags`        | Tags cadastradas na conta por tipo de entidade |
 | `get_entity_tags` | Tags aplicadas a um registro                   |
 | `add_tags`        | Adicionar tags preservando as existentes       |

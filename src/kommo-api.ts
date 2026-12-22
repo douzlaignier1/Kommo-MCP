@@ -261,6 +261,13 @@ export interface KommoReadableField {
   raw: Array<Record<string, unknown>>;
 }
 
+export interface KommoBotSummary {
+  id: number;
+  name: string;
+  type_functionality: unknown;
+  active: boolean | null;
+}
+
 export type EventEntityType = 'lead' | 'contact' | 'company' | 'task' | 'customer';
 
 export interface EventListOptions {
@@ -871,6 +878,30 @@ export class KommoAPI {
     return response.data && typeof response.data === 'object'
       ? response.data
       : { _embedded: { webhooks: [] } };
+  }
+
+  // ===== BOTS =====
+  /** Lista os Salesbots pela rota oficial. Conta sem bot responde 204. Para em 10 páginas e avisa. */
+  async getBots(): Promise<{ total: number; complete: boolean; bots: KommoBotSummary[] }> {
+    const pageSize = 50;
+    const bots = new Map<number, KommoBotSummary>();
+    let complete = false;
+    for (let page = 1; page <= 10 && !complete; page += 1) {
+      const response = await this.client.get('/api/v4/bots', { params: { limit: pageSize, page } });
+      const items: Array<Record<string, unknown>> = response.data?._embedded?.items ?? [];
+      const before = bots.size;
+      for (const item of items) {
+        const active = (item.settings as { active?: unknown } | undefined)?.active;
+        bots.set(Number(item.id), {
+          id: Number(item.id),
+          name: String(item.name ?? ''),
+          type_functionality: item.type_functionality ?? null,
+          active: typeof active === 'boolean' ? active : null,
+        });
+      }
+      complete = items.length < pageSize || bots.size === before;
+    }
+    return { total: bots.size, complete, bots: [...bots.values()] };
   }
 
   // ===== TAGS =====
